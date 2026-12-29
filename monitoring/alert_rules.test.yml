@@ -1,0 +1,50 @@
+# Run: promtool test rules alert_rules.test.yml   (from monitoring/)
+rule_files:
+  - alert_rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'probe_success{job="printdesk-http",instance="http://127.0.0.1/"}'
+        values: "1x4 0x8 1x4"
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: PrintDeskProbeFailed
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: PrintDeskProbeFailed
+        exp_alerts:
+          - exp_labels: {severity: critical, job: printdesk-http, instance: "http://127.0.0.1/"}
+            exp_annotations:
+              summary: PrintDesk HTTP probe has failed for 1 minute
+              action: Check "systemctl status nginx" and /var/log/nginx/printdesk.error.log
+      - eval_time: 3m30s
+        alertname: PrintDeskProbeFailed
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'probe_duration_seconds{job="printdesk-http",instance="http://127.0.0.1/"}'
+        values: "0.8x20"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PrintDeskHighLatency
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrintDeskHighLatency
+        exp_alerts:
+          - exp_labels: {severity: warning, job: printdesk-http, instance: "http://127.0.0.1/"}
+            exp_annotations:
+              summary: PrintDesk probe latency above 500 ms for 2 minutes
+              action: Check VM CPU, memory, disk and Nginx logs
+
+  - interval: 15s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PrintDeskProbeNoData
+        exp_alerts:
+          - exp_labels: {severity: critical, job: printdesk-http}
+            exp_annotations:
+              summary: No probe data. This is "unknown", not "healthy"
+              action: Check prometheus and blackbox_exporter services

@@ -1,0 +1,38 @@
+groups:
+  - name: printdesk
+    rules:
+      - alert: PrintDeskProbeFailed
+        expr: probe_success{job="printdesk-http"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: PrintDesk HTTP probe has failed for 1 minute
+          action: Check "systemctl status nginx" and /var/log/nginx/printdesk.error.log
+
+      - alert: PrintDeskHighLatency
+        expr: probe_duration_seconds{job="printdesk-http"} > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: PrintDesk probe latency above 500 ms for 2 minutes
+          action: Check VM CPU, memory, disk and Nginx logs
+
+      - alert: PrintDeskProbeNoData
+        expr: absent(probe_success{job="printdesk-http"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No probe data. This is "unknown", not "healthy"
+          action: Check prometheus and blackbox_exporter services
+
+      - alert: PrintDeskExporterDown
+        expr: up{job=~"node|blackbox-exporter|printdesk-http"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape target {{ $labels.job }} is down"
+          action: Restart the affected exporter and check its journal

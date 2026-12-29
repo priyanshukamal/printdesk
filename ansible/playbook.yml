@@ -1,0 +1,314 @@
+---
+- name: Configure the PrintDesk VM
+  hosts: printdesk
+  become: true
+  vars:
+    prometheus_version: "3.5.0"
+    prometheus_sha256: "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a"
+    blackbox_version: "0.28.0"
+    blackbox_sha256: "caf5d242fb1cf6d5cb678f3f799f22703d4fafea26b03dcbbd7e1f1825e06329"
+    node_exporter_version: "1.10.2"
+    node_exporter_sha256: "c46e5b6f53948477ff3a19d97c58307394a29fe64a01905646f026ddc32cb65b"
+    web_root: /var/www/printdesk
+    textfile_dir: /var/lib/node_exporter/textfile_collector
+    repo_root: "{{ playbook_dir }}/.."
+    exporters:
+      - name: prometheus
+        version: "{{ prometheus_version }}"
+        sha256: "{{ prometheus_sha256 }}"
+        binaries: [prometheus, promtool]
+      - name: blackbox_exporter
+        version: "{{ blackbox_version }}"
+        sha256: "{{ blackbox_sha256 }}"
+        binaries: [blackbox_exporter]
+      - name: node_exporter
+        version: "{{ node_exporter_version }}"
+        sha256: "{{ node_exporter_sha256 }}"
+        binaries: [node_exporter]
+
+  tasks:
+    - name: Require x86_64 Ubuntu
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ansible_facts['architecture'] == 'x86_64'
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name: [nginx, unzip, curl, ca-certificates, gnupg, python3, python3-debian]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create apt keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Add the Microsoft Azure CLI repository
+      ansible.builtin.deb822_repository:
+        name: azure-cli
+        uris: https://packages.microsoft.com/repos/azure-cli/
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: [main]
+        architectures: [amd64]
+        signed_by: https://packages.microsoft.com/keys/microsoft.asc
+      register: azure_repo
+
+    - name: Add the Grafana OSS repository
+      ansible.builtin.deb822_repository:
+        name: grafana
+        uris: https://apt.grafana.com
+        suites: stable
+        components: [main]
+        signed_by: https://apt.grafana.com/gpg-full.key
+      register: grafana_repo
+
+    - name: Refresh apt cache after adding repositories
+      ansible.builtin.apt:
+        update_cache: true
+      when: azure_repo is changed or grafana_repo is changed
+
+    - name: Install Azure CLI and Grafana OSS
+      ansible.builtin.apt:
+        name: [azure-cli, grafana]
+        state: present
+
+    - name: Create service accounts
+      ansible.builtin.user:
+        name: "{{ item }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+      loop: [prometheus, blackbox_exporter, node_exporter]
+
+    - name: Download pinned exporter releases (checksum verified)
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/{{ item.name }}/releases/download/v{{ item.version }}/{{ item.name }}-{{ item.version }}.linux-amd64.tar.gz"
+        dest: "/var/cache/{{ item.name }}-{{ item.version }}.tar.gz"
+        checksum: "sha256:{{ item.sha256 }}"
+        mode: "0644"
+      loop: "{{ exporters }}"
+
+    - name: Create versioned install directories
+      ansible.builtin.file:
+        path: "/opt/{{ item.name }}-{{ item.version }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ exporters }}"
+
+    - name: Unpack exporter releases
+      ansible.builtin.unarchive:
+        src: "/var/cache/{{ item.name }}-{{ item.version }}.tar.gz"
+        dest: "/opt/{{ item.name }}-{{ item.version }}"
+        remote_src: true
+        extra_opts: [--strip-components=1]
+        creates: "/opt/{{ item.name }}-{{ item.version }}/{{ item.binaries[0] }}"
+      loop: "{{ exporters }}"
+
+    - name: Link binaries into /usr/local/bin
+      ansible.builtin.file:
+        src: "/opt/{{ item.0.name }}-{{ item.0.version }}/{{ item.1 }}"
+        dest: "/usr/local/bin/{{ item.1 }}"
+        state: link
+        force: true
+      loop: "{{ exporters | subelements('binaries') }}"
+      loop_control:
+        label: "{{ item.1 }}"
+      notify: Restart monitoring
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default('root') }}"
+        mode: "{{ item.mode | default('0755') }}"
+      loop:
+        - { path: /etc/prometheus }
+        - { path: /etc/blackbox_exporter }
+        - { path: /var/lib/prometheus, owner: prometheus, mode: "0750" }
+        - { path: /var/lib/node_exporter }
+        - { path: "{{ textfile_dir }}" }
+        - { path: "{{ web_root }}/releases/bootstrap" }
+        - { path: /var/lib/printdesk }
+        - { path: /var/log/printdesk }
+        - { path: /opt/printdesk/bin }
+        - { path: /etc/nginx/printdesk-drill.d }
+        - { path: /etc/systemd/system/grafana-server.service.d }
+        - { path: /var/lib/grafana/dashboards }
+
+    - name: Install bootstrap placeholder page
+      ansible.builtin.copy:
+        content: "<!doctype html><title>PrintDesk</title><p>PrintDesk is awaiting its first release.</p>\n"
+        dest: "{{ web_root }}/releases/bootstrap/index.html"
+        mode: "0644"
+
+    - name: Check for a current release
+      ansible.builtin.stat:
+        path: "{{ web_root }}/current"
+      register: current_link
+
+    - name: Point current at the placeholder (first run only)
+      ansible.builtin.file:
+        src: "{{ web_root }}/releases/bootstrap"
+        dest: "{{ web_root }}/current"
+        state: link
+      when: not current_link.stat.exists
+
+    - name: Configure Nginx on loopback only
+      ansible.builtin.template:
+        src: templates/nginx-printdesk.conf.j2
+        dest: /etc/nginx/sites-available/printdesk
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Enable the PrintDesk site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/printdesk
+        dest: /etc/nginx/sites-enabled/printdesk
+        state: link
+      notify: Reload nginx
+
+    - name: Remove the public default site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload nginx
+
+    - name: Install deployment and drill scripts
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/scripts/{{ item }}"
+        dest: "/opt/printdesk/bin/{{ item }}"
+        mode: "0755"
+      loop: [deploy.sh, rollback.sh, drill.sh]
+
+    - name: Install Prometheus configuration
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/{{ item }}"
+        dest: "/etc/prometheus/{{ item }}"
+        mode: "0644"
+      loop: [prometheus.yml, alert_rules.yml]
+      notify: Restart monitoring
+
+    - name: Validate Prometheus configuration and rules
+      ansible.builtin.command: /usr/local/bin/promtool check config /etc/prometheus/prometheus.yml
+      changed_when: false
+
+    - name: Install Blackbox configuration
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/blackbox.yml"
+        dest: /etc/blackbox_exporter/blackbox.yml
+        mode: "0644"
+      notify: Restart monitoring
+
+    - name: Install systemd units
+      ansible.builtin.template:
+        src: "templates/{{ item }}.service.j2"
+        dest: "/etc/systemd/system/{{ item }}.service"
+        mode: "0644"
+      loop: [prometheus, blackbox_exporter, node_exporter]
+      notify: Restart monitoring
+
+    - name: Bind Grafana to loopback
+      ansible.builtin.template:
+        src: templates/grafana-override.conf.j2
+        dest: /etc/systemd/system/grafana-server.service.d/printdesk.conf
+        mode: "0644"
+      notify: Restart grafana
+
+    - name: Provision the Grafana datasource and dashboard provider
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/grafana/{{ item.src }}"
+        dest: "/etc/grafana/provisioning/{{ item.dest }}"
+        group: grafana
+        mode: "0640"
+      loop:
+        - { src: datasource.yml, dest: datasources/printdesk.yml }
+        - { src: dashboards.yml, dest: dashboards/printdesk.yml }
+      notify: Restart grafana
+
+    - name: Install the PrintDesk dashboard
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/grafana/printdesk-dashboard.json"
+        dest: /var/lib/grafana/dashboards/printdesk-dashboard.json
+        mode: "0644"
+
+    - name: Enable and start services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: [nginx, node_exporter, blackbox_exporter, prometheus, grafana-server]
+
+    - name: Apply pending handlers before verification
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify local endpoints
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        status_code: 200
+      register: endpoint
+      until: endpoint.status == 200
+      retries: 20
+      delay: 3
+      loop:
+        - http://127.0.0.1/
+        - http://127.0.0.1:9090/-/ready
+        - http://127.0.0.1:9100/metrics
+        - http://127.0.0.1:9115/-/healthy
+        - http://127.0.0.1:3000/api/health
+
+    - name: Record installed versions
+      ansible.builtin.shell: |
+        set -o pipefail
+        {
+          nginx -v 2>&1
+          echo "azure-cli $(az version --query '"azure-cli"' -o tsv)"
+          unzip -v | head -n 1
+          prometheus --version 2>&1 | head -n 1
+          blackbox_exporter --version 2>&1 | head -n 1
+          node_exporter --version 2>&1 | head -n 1
+          dpkg-query -W -f='grafana ${Version}\n' grafana
+        } > /opt/printdesk/versions.txt
+        cat /opt/printdesk/versions.txt
+      args:
+        executable: /bin/bash
+      register: versions
+      changed_when: false
+
+    - name: Show installed versions
+      ansible.builtin.debug:
+        var: versions.stdout_lines
+
+    - name: Collect listening sockets
+      ansible.builtin.command: ss -H -ltn
+      register: sockets
+      changed_when: false
+
+    - name: Assert web and monitoring ports listen only on loopback
+      ansible.builtin.assert:
+        that:
+          - >-
+            sockets.stdout_lines | map('split') | map(attribute=3)
+            | select('search', ':(80|8081|3000|9090|9100|9115)$')
+            | reject('match', '^127[.]0[.]0[.]1:') | list | length == 0
+        success_msg: All web and monitoring ports are loopback only
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.shell: nginx -t && systemctl restart nginx
+      changed_when: true
+
+    - name: Restart monitoring
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+        daemon_reload: true
+      loop: [node_exporter, blackbox_exporter, prometheus]
+
+    - name: Restart grafana
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        state: restarted
+        daemon_reload: true
