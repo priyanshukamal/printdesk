@@ -1,0 +1,38 @@
+flowchart LR
+  Dev["Team Ubuntu machine<br/>Terraform, Ansible, SSH"]
+  subgraph GitHub
+    PR["Pull request<br/>validate + package<br/>no Azure token"]
+    Main["Push to main<br/>deploy job (OIDC)"]
+  end
+  Entra["Microsoft Entra ID<br/>trainer federation"]
+  subgraph Control["Trainer-managed"]
+    Blob[("Private Blob container<br/>versioned ZIP + SHA256")]
+    UAMI["VM runtime UAMI"]
+  end
+  subgraph RG["Team Workload resource group"]
+    PIP["Standard public IP"]
+    subgraph VNet["VNet 10.20.0.0/16"]
+      subgraph Subnet["Subnet 10.20.1.0/24 + NSG: SSH from team CIDR only"]
+        NIC["NIC"]
+        subgraph VM["Ubuntu VM + managed OS disk"]
+          Nginx["Nginx 127.0.0.1:80 / :8081"]
+          BB["Blackbox :9115"]
+          NE["Node Exporter :9100"]
+          Prom["Prometheus :9090"]
+          Graf["Grafana :3000"]
+        end
+      end
+    end
+  end
+  PR --> Main
+  Main -- "OIDC token" --> Entra
+  Main -- "upload (Entra auth)" --> Blob
+  Main -- "Run Command via Azure Resource Manager" --> VM
+  UAMI -. "attached to" .-> VM
+  VM -- "download as UAMI, HTTPS outbound" --> Blob
+  Dev -- "Terraform via ARM" --> RG
+  Dev -- "SSH 22 + tunnel 8080/3000/9090" --> PIP --> NIC --> VM
+  Prom -- scrape --> BB
+  Prom -- scrape --> NE
+  BB -- "HTTP probe" --> Nginx
+  Graf -- query --> Prom

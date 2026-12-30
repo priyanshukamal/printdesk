@@ -1,0 +1,175 @@
+name: ci-cd
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "22"
+
+      - name: Unit tests
+        run: node --test tests/logic.test.js
+
+      - name: JavaScript syntax check
+        run: |
+          for f in site/*.js tests/*.js; do
+            echo "node --check $f"
+            node --check "$f"
+          done
+
+      - name: Shell script lint
+        run: shellcheck scripts/*.sh
+
+      - name: Local HTTP smoke test
+        run: bash scripts/smoke-test.sh site
+
+  package:
+    name: package
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      package: ${{ steps.pack.outputs.package }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      build_id: ${{ steps.pack.outputs.build_id }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Stamp version.json and ZIP site/
+        id: pack
+        env:
+          BUILD_ID: ${{ github.run_number }}.${{ github.run_attempt }}
+        run: |
+          bash scripts/package.sh "$GITHUB_SHA" "$BUILD_ID"
+          . dist/release.env
+          {
+            echo "version=$VERSION"
+            echo "package=$PACKAGE"
+            echo "sha256=$SHA256"
+            echo "build_id=$BUILD_ID"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release package"
+            echo "- Package: \`$PACKAGE\`"
+            echo "- SHA256: \`$SHA256\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ZIP and checksum
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: printdesk-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  deploy:
+    name: deploy
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AZURE_VM_NAME != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: printdesk-deploy
+      cancel-in-progress: false
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+      STORAGE_ACCOUNT: ${{ vars.STORAGE_ACCOUNT }}
+      STORAGE_CONTAINER: ${{ vars.STORAGE_CONTAINER }}
+      RUNTIME_UAMI_CLIENT_ID: ${{ vars.RUNTIME_UAMI_CLIENT_ID }}
+      VERSION: ${{ needs.package.outputs.version }}
+      PACKAGE: ${{ needs.package.outputs.package }}
+      SHA256: ${{ needs.package.outputs.sha256 }}
+      BUILD_ID: ${{ needs.package.outputs.build_id }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download package artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: printdesk-${{ github.sha }}
+          path: dist
+
+      - name: Verify artifact checksum
+        run: cd dist && sha256sum -c "$PACKAGE.sha256"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Upload package to private Blob container
+        run: |
+          for f in "$PACKAGE" "$PACKAGE.sha256"; do
+            az storage blob upload --auth-mode login \
+              --account-name "$STORAGE_ACCOUNT" --container-name "$STORAGE_CONTAINER" \
+              --name "releases/$GITHUB_SHA/$f" --file "dist/$f" \
+              --overwrite true --no-progress --output none
+            echo "Uploaded releases/$GITHUB_SHA/$f"
+          done
+
+      - name: Deploy through Run Command and verify
+        run: |
+          export BLOB="releases/$GITHUB_SHA/$PACKAGE" COMMIT="$GITHUB_SHA"
+          bash scripts/run-remote.sh
+
+      - name: Record release evidence
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "build_id=$BUILD_ID"
+            echo "commit=$GITHUB_SHA"
+            echo "version=$VERSION"
+            echo "package=$PACKAGE"
+            echo "sha256=$SHA256"
+            echo "status=$JOB_STATUS"
+            echo "finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } | tee release-record.txt
+
+      - name: Upload deployment logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: deploy-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            release-record.txt
+            deploy-output.log
+          if-no-files-found: warn

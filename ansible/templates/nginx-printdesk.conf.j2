@@ -1,0 +1,33 @@
+# Managed by Ansible. Loopback only; reach it through an SSH tunnel.
+server {
+    listen 127.0.0.1:80 default_server;
+    server_name _;
+    root {{ web_root }}/current;
+    index index.html;
+    server_tokens off;
+    access_log /var/log/nginx/printdesk.access.log;
+    error_log  /var/log/nginx/printdesk.error.log warn;
+
+    # Drill-only snippets (scripts/drill.sh latency-on). Empty normally.
+    include /etc/nginx/printdesk-drill.d/*.conf;
+
+    add_header Cache-Control "no-cache" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+
+# Pre-switch check of a staged release.
+server {
+    listen 127.0.0.1:8081;
+    server_name _;
+    root {{ web_root }}/candidate;
+    index index.html;
+    access_log /var/log/nginx/printdesk.candidate.log;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
