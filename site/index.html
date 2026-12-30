@@ -10,8 +10,9 @@
 <label for="job">Job ID</label><input id="job" maxlength="9" placeholder="e.g. PD-101" required pattern="[pP][dD]-[0-9]{3,6}" title="PD- followed by 3 to 6 digits">
 <label for="category">Document category</label><select id="category" required><option value="">Choose a category</option></select>
 <label for="pages-input">Number of pages</label><input id="pages-input" type="number" min="1" max="500" step="1" placeholder="e.g. 25" required>
+<label for="print-mode">Print mode</label><select id="print-mode" required><option value="">Choose a print mode</option></select>
 <button class="primary" type="submit">Register job</button><p id="message" role="status" aria-live="polite"></p></form>
 <p class="note">Training data only. Jobs are saved in this browser; no documents are uploaded or sent for printing.</p></section>
 <section class="card"><div class="section-head"><h2>Print queue</h2><label class="filter">Status <select id="filter"><option value="all">All</option><option value="pending">Pending</option><option value="completed">Completed</option></select></label></div>
-<div class="table-wrap"><table><thead><tr><th>Job / category</th><th>Pages</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead><tbody id="records"></tbody></table></div><p id="empty" class="empty" hidden>No jobs match this view.</p></section></div>
+<div class="table-wrap"><table><thead><tr><th>Job / category</th><th>Pages</th><th>Print mode</th><th>Rate</th><th>Est. charge</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead><tbody id="records"></tbody></table></div><p id="empty" class="empty" hidden>No jobs match this view.</p></section></div>
 <footer>PrintDesk — Synthetic training data</footer></main></body></html>
