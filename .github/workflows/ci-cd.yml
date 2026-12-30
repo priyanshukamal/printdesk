@@ -92,7 +92,7 @@ jobs:
   deploy:
     name: deploy
     needs: package
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AZURE_VM_NAME != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
